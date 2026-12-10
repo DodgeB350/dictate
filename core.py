@@ -6,6 +6,7 @@ import logging.handlers
 import re
 import subprocess
 import threading
+import time
 import wave
 from pathlib import Path
 
@@ -198,6 +199,59 @@ def notify(msg, urgency="normal", timeout_ms=1500):
         pass
 
 
+def _wl_read():
+    """Current clipboard as (mime, bytes), or None if empty/unreadable."""
+    try:
+        types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=2)
+        if types.returncode != 0:
+            return None
+        names = types.stdout.decode(errors="replace").split()
+        if not names:
+            return None
+        mime = next((n for n in names if n.startswith("text/plain")), names[0])
+        data = subprocess.run(["wl-paste", "--no-newline", "--type", mime],
+                              capture_output=True, timeout=2)
+        return (mime, data.stdout) if data.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _wl_copy(data, *args):
+    # wl-copy forks a server process: never capture its output, or run() hangs.
+    subprocess.run(["wl-copy", *args], input=data, check=True, timeout=2,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def paste_text(text):
+    """Wayland: paste via clipboard + Shift+Insert.
+
+    `ydotool type` sends US scancodes, so umlauts are dropped and quotes turn
+    into dead keys on US-International. Pasting is independent of the layout.
+    Both selections are set because terminals paste PRIMARY on Shift+Insert.
+    Returns False if the tools are missing or fail.
+    """
+    previous = _wl_read()
+    try:
+        data = text.encode("utf-8")
+        _wl_copy(data)
+        _wl_copy(data, "--primary")
+        time.sleep(0.1)
+        # 42 = left shift, 110 = insert
+        subprocess.run(["ydotool", "key", "42:1", "110:1", "110:0", "42:0"],
+                       check=True, timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        log.error("paste failed: %s", e)
+        return False
+    if previous:
+        time.sleep(0.5)  # give the target app time to read the clipboard
+        try:
+            _wl_copy(previous[1], "--type", previous[0])
+        except (OSError, subprocess.SubprocessError) as e:
+            log.error("clipboard restore failed: %s", e)
+    return True
+
+
 def type_text(text):
     if not text:
         return
@@ -214,6 +268,8 @@ def type_text(text):
         keyboard.Controller().type(text)
         return
     on_x11 = os.environ.get("XDG_SESSION_TYPE") == "x11"
+    if not on_x11 and os.environ.get("WAYLAND_DISPLAY") and paste_text(text):
+        return
     tools = ["xdotool", "ydotool"] if on_x11 else ["ydotool", "xdotool"]
     for tool in tools:
         try:
